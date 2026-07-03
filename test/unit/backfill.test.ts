@@ -431,6 +431,103 @@ describe("GitHub backfill", () => {
     expect(refreshed.installations).toEqual(expect.arrayContaining([expect.objectContaining({ installationId: 124, status: "healthy" })]));
   });
 
+  describe("installation health — Orb broker mode (#selfhost-runtime-drift)", () => {
+    it("reports healthy with authMode 'broker' and no fabricated missing permissions when the token broker mints successfully", async () => {
+      const env = createTestEnv({ ORB_ENROLLMENT_SECRET: "orbsec_test" }); // broker mode — no GITHUB_APP_PRIVATE_KEY
+      await upsertInstallation(env, {
+        installation: {
+          id: 900,
+          account: { login: "brokered-owner", id: 9, type: "User" },
+          repository_selection: "selected",
+        },
+      });
+      const calls: string[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+        const url = input.toString();
+        calls.push(url);
+        if (url.endsWith("/v1/orb/token")) return Response.json({ token: "ghs_brokered", installationId: 900 });
+        return new Response("not found", { status: 404 });
+      });
+
+      const result = await refreshInstallationHealth(env);
+
+      expect(result.installations[0]).toMatchObject({
+        status: "healthy",
+        authMode: "broker",
+        missingPermissions: [],
+        missingEvents: [],
+        errorSummary: undefined,
+      });
+      // Never takes the local App-JWT path (which would 404 here and throw "credentials not configured").
+      expect(calls.some((url) => url.includes("/app/installations/"))).toBe(false);
+      expect(await renderMetrics()).toContain('gittensory_installation_health_broker_probe_total{result="ok"} 1');
+    });
+
+    it("reports needs_attention with a broker-specific errorSummary (not the local App-key message) when the token broker fails to mint", async () => {
+      const env = createTestEnv({ ORB_ENROLLMENT_SECRET: "orbsec_test" });
+      await upsertInstallation(env, {
+        installation: { id: 901, account: { login: "brokered-owner", id: 9, type: "User" }, repository_selection: "selected" },
+      });
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+        const url = input.toString();
+        if (url.endsWith("/v1/orb/token")) return new Response("broker down", { status: 500 });
+        return new Response("not found", { status: 404 });
+      });
+
+      const result = await refreshInstallationHealth(env);
+
+      expect(result.installations[0]?.status).toBe("needs_attention");
+      expect(result.installations[0]?.authMode).toBe("broker");
+      expect(result.installations[0]?.errorSummary).toMatch(/token/i);
+      expect(result.installations[0]?.errorSummary).not.toMatch(/GitHub App credentials are not configured/);
+      expect(await renderMetrics()).toContain('gittensory_installation_health_broker_probe_total{result="failed"} 1');
+    });
+
+    it("enrichInstallationHealth's broker branch reports introspection-unavailable remediation, not fabricated grants or gaps", () => {
+      const healthy = enrichInstallationHealth({
+        installationId: 902,
+        accountLogin: "brokered-owner",
+        repositorySelection: "selected",
+        installedReposCount: 1,
+        registeredInstalledCount: 1,
+        status: "healthy",
+        missingPermissions: [],
+        missingEvents: [],
+        permissions: {},
+        events: [],
+        checkedAt: "2026-07-03T00:00:00.000Z",
+        authMode: "broker",
+      });
+      expect(healthy.permissionRemediation).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ permission: "pull_requests", currentAccess: "unavailable_in_broker_mode", ok: true }),
+        ]),
+      );
+      expect(healthy.eventRemediation).toEqual(
+        expect.arrayContaining([expect.objectContaining({ event: "issues", ok: true })]),
+      );
+      expect(healthy.repairSteps.join(" ")).toMatch(/token broker is reachable/i);
+
+      const degraded = enrichInstallationHealth({
+        installationId: 903,
+        accountLogin: "brokered-owner",
+        repositorySelection: "selected",
+        installedReposCount: 1,
+        registeredInstalledCount: 1,
+        status: "needs_attention",
+        missingPermissions: [],
+        missingEvents: [],
+        permissions: {},
+        events: [],
+        checkedAt: "2026-07-03T00:00:00.000Z",
+        errorSummary: "Token broker did not mint an installation token: 500.",
+        authMode: "broker",
+      });
+      expect(degraded.permissionRemediation.every((entry) => entry.ok === false)).toBe(true);
+      expect(degraded.repairSteps.join(" ")).toContain("Token broker did not mint an installation token: 500.");
+    });
+  });
+
   it("normalizes stale automatic installation repository event health", () => {
     const health = enrichInstallationHealth({
       installationId: 125,
@@ -444,6 +541,7 @@ describe("GitHub backfill", () => {
       permissions: { metadata: "read", pull_requests: "write", issues: "write" },
       events: ["issues", "issue_comment", "pull_request", "repository"],
       checkedAt: "2026-06-05T00:00:00.000Z",
+      authMode: "local",
     });
 
     expect(health).toMatchObject({
@@ -466,6 +564,7 @@ describe("GitHub backfill", () => {
       permissions: { metadata: "read", pull_requests: "read", issues: "write" },
       events: ["issues", "issue_comment", "pull_request", "repository"],
       checkedAt: "2026-06-05T00:00:00.000Z",
+      authMode: "local",
     });
 
     expect(health.requiredPermissions).toMatchObject({ pull_requests: "write" }); // not the baseline read
@@ -487,6 +586,7 @@ describe("GitHub backfill", () => {
       permissions: { metadata: "read", issues: "write" },
       events: ["issues", "issue_comment", "pull_request", "repository"],
       checkedAt: "2026-06-05T00:00:00.000Z",
+      authMode: "local",
     });
 
     expect(health.requiredPermissions).toMatchObject({ pull_requests: "read" });
@@ -606,6 +706,7 @@ describe("GitHub backfill", () => {
       permissions: { metadata: "read", pull_requests: "read", issues: "write" },
       events: ["issues", "issue_comment", "pull_request", "repository", "installation_repositories"],
       checkedAt: "2026-05-28T00:00:00.000Z",
+      authMode: "local",
     });
 
     expect(repair.repairSteps).toEqual(["No repair needed."]);
@@ -637,6 +738,7 @@ describe("GitHub backfill", () => {
       permissions: { metadata: "read", pull_requests: "read", issues: "write" },
       events: ["issues", "issue_comment", "pull_request", "repository", "installation_repositories"],
       checkedAt: "2026-05-28T00:00:00.000Z",
+      authMode: "local",
     });
 
     expect(repair.requiredPermissions.pull_requests).toBe("write");
@@ -673,6 +775,7 @@ describe("GitHub backfill", () => {
       permissions: { metadata: "read", pull_requests: "read", issues: "read" },
       events: ["issues", "issue_comment", "pull_request", "repository", "installation_repositories"],
       checkedAt: "2026-05-28T00:00:00.000Z",
+      authMode: "local",
     });
 
     expect(repair.modeImpacts).toEqual(
