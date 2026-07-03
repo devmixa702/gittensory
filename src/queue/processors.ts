@@ -881,7 +881,9 @@ export async function processJob(env: Env, message: JobMessage): Promise<void> {
       await executeAgentRun(env, message.runId);
       return;
     case "notify-evaluate": {
-      const deliveries = await evaluateNotificationEvent(env, message.event);
+      const deliveries = (
+        await Promise.all(message.events.map((event) => evaluateNotificationEvent(env, event)))
+      ).flat();
       await Promise.all(
         deliveries.map((delivery) =>
           env.JOBS.send({
@@ -4850,10 +4852,8 @@ async function processGitHubWebhook(
       payload.installation?.id,
       detectNotificationEvents(eventName, payload),
     );
-    for (const notificationEvent of [
-      ...trustedReviewEvents,
-      ...issueWatchEvents,
-    ]) {
+    const notificationEvents = [...trustedReviewEvents, ...issueWatchEvents];
+    for (const notificationEvent of notificationEvents) {
       await recordAuditEvent(env, {
         eventType: "notification.event_detected",
         actor: notificationEvent.actorLogin,
@@ -4870,10 +4870,16 @@ async function processGitHubWebhook(
           deeplink: notificationEvent.deeplink,
         },
       });
+    }
+    // Batched (#selfhost-maintenance-self-pin): every event this ONE webhook delivery detected rides in a
+    // single notify-evaluate job instead of one job per event -- the audit trail above still records each
+    // event individually, so nothing about observability changes, only how many maintenance-lane rows a
+    // multi-watcher issue (or a review event landing alongside issue-watch matches) creates.
+    if (notificationEvents.length > 0) {
       await env.JOBS.send({
         type: "notify-evaluate",
         requestedBy: "webhook",
-        event: notificationEvent,
+        events: notificationEvents,
       });
     }
 
